@@ -98,8 +98,10 @@ its host address, so the server takes page-locked host memory from CUDA's
 virtual memory management instead: `cuMemCreate` with a host location, mapped
 into the connection's arena and opened to the CPU and the device at one
 address. The driver honors a requested device address only in a low band of
-the address space, so such a server hosts its arenas from 128 GiB to 384 GiB,
-32 GiB per connection, and a client adopts that window during the handshake.
+the address space, and only for a range that was unmapped when the driver
+started. Such a server therefore hosts its arenas from 256 GiB to 512 GiB,
+32 GiB per connection, without a placeholder mapping, and a client adopts
+that window during the handshake.
 
 Each page-locked allocation occupies a multiple of 2 MiB there, and its
 address range is not reused within a connection. `cuMemAllocManaged` returns

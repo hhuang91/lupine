@@ -157,14 +157,19 @@ int lupine_va_reserve_server(conn_t *conn, uintptr_t base, size_t size) {
         (base - window.base) % arena != 0) {
       return -1;
     }
+    // The driver reserves this arena itself. A range that is mapped when the
+    // driver starts stays closed to the driver after the mapping is gone, so
+    // no placeholder holds the arena.
+    conn->va_base = base;
+    conn->va_size = size;
+    conn->va_next = base;
+    return 0;
   }
   if (lupine_va_reserve_exact(base, size) == nullptr) {
     return -1;
   }
   // Keep the placeholder for the connection lifetime. Backends replace only
   // monotonically claimed portions, so MAP_FIXED never touches foreign VMAs.
-  // The CUDA backend replaces the whole placeholder with an address
-  // reservation of the driver where the driver has to place the memory.
   conn->va_base = base;
   conn->va_size = size;
   conn->va_next = base;

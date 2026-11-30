@@ -1135,6 +1135,15 @@ void test_server_hosts_arenas_only_in_a_set_window() {
           "server refused a slot of its set window");
   require(conn.va_base == window.base + 3 * arena && conn.va_size == arena,
           "server recorded another range than the slot");
+  // The driver of such a server reserves the arena, so the range stays
+  // unmapped until then.
+  void *unmapped =
+      mmap(reinterpret_cast<void *>(conn.va_base), arena, PROT_NONE,
+           MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE,
+           -1, 0);
+  require(unmapped == reinterpret_cast<void *>(conn.va_base),
+          "server mapped a placeholder for an arena of its set window");
+  munmap(unmapped, arena);
   lupine_va_release(&conn);
 
   // The client of this single-process pair names its arena without mapping it,

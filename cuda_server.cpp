@@ -2746,7 +2746,7 @@ bool lupine_record_server_allocation(
 }
 
 #if defined(__linux__) && CUDA_VERSION >= 12020
-// Arenas whose placeholder a CUDA address reservation has replaced.
+// Arenas that a CUDA address reservation holds.
 struct lupine_server_vmm_state {
   std::mutex mutex;
   std::unordered_set<conn_t *> reserved;
@@ -2755,16 +2755,15 @@ struct lupine_server_vmm_state {
 lupine_server_vmm_state lupine_server_vmm;
 
 // The driver places memory at an arena address only inside a reservation of
-// its own, and it honors the address of a reservation only where nothing else
-// is mapped. One reservation therefore takes the place of the whole
-// placeholder, when the first allocation needs it.
+// its own, and it honors the address of a reservation only for a range that
+// was unmapped when the driver started. The arena therefore has no
+// placeholder, and one reservation takes the whole of it when the first
+// allocation arrives.
 CUresult lupine_server_vmm_reserve_arena(conn_t *conn) {
   std::lock_guard<std::mutex> lock(lupine_server_vmm.mutex);
   if (lupine_server_vmm.reserved.count(conn) != 0) {
     return CUDA_SUCCESS;
   }
-  void *base = reinterpret_cast<void *>(conn->va_base);
-  munmap(base, conn->va_size);
   CUdeviceptr reserved = 0;
   CUresult result =
       cuMemAddressReserve(&reserved, conn->va_size, 0, conn->va_base, 0);
@@ -2773,11 +2772,6 @@ CUresult lupine_server_vmm_reserve_arena(conn_t *conn) {
     result = CUDA_ERROR_NOT_SUPPORTED;
   }
   if (result != CUDA_SUCCESS) {
-    // Hold the range again, so that no other mapping lands in the arena.
-    (void)lupine_server_mmap(nullptr, base, conn->va_size, 0, PROT_NONE,
-                             MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE |
-                                 MAP_FIXED_NOREPLACE,
-                             -1, 0);
     return result;
   }
   lupine_server_vmm.reserved.insert(conn);
