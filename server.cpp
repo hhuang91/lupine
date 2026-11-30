@@ -355,6 +355,10 @@ static int lupine_client_handler_exit() {
 }
 
 int client_handler(lupine_socket_t connfd) {
+#ifdef LUPINE_BUILD_CUDA_BACKEND
+  // The handshake states the arena window, which depends on the driver.
+  lupine_server_configure_identity_memory();
+#endif
   const rpc_http2_server_metadata metadata = {
 #ifdef LUPINE_BACKEND_VERSION
       LUPINE_BACKEND_VERSION,

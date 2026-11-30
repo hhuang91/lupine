@@ -41,9 +41,21 @@ void *lupine_va_reserve_exact(uintptr_t base, size_t size) {
   }
   return mapping;
 }
+
+// Set by lupine_va_set_local_window; a size of zero selects the platform's
+// window.
+lupine_va_window lupine_va_stated_window = {};
 #endif
 
 } // namespace
+
+void lupine_va_set_local_window(const lupine_va_window &window) {
+#if defined(_WIN32) || defined(__APPLE__)
+  (void)window;
+#else
+  lupine_va_stated_window = window;
+#endif
+}
 
 void lupine_va_release(conn_t *conn) {
   if (conn == nullptr || conn->va_size == 0) {
@@ -64,6 +76,9 @@ lupine_va_window lupine_va_local_window(void) {
   // No arena can be hosted here, so state none and let the peer fall back.
   return {};
 #else
+  if (lupine_va_stated_window.size != 0) {
+    return lupine_va_stated_window;
+  }
   return {LUPINE_VA_FIRST_BASE, LUPINE_VA_ARENA_SIZE * LUPINE_VA_ARENA_COUNT};
 #endif
 }
@@ -131,11 +146,25 @@ int lupine_va_reserve_server(conn_t *conn, uintptr_t base, size_t size) {
 #if defined(_WIN32) || defined(__APPLE__)
   return -1;
 #else
+  // A window this server set is the only range its driver hosts an arena in.
+  // A request for any other range is refused; the refusal carries the window,
+  // and the client retries inside it.
+  if (lupine_va_stated_window.size != 0) {
+    const lupine_va_window &window = lupine_va_stated_window;
+    const size_t arena = window.size / LUPINE_VA_ARENA_COUNT;
+    if (size != arena || base < window.base ||
+        base - window.base > window.size - arena ||
+        (base - window.base) % arena != 0) {
+      return -1;
+    }
+  }
   if (lupine_va_reserve_exact(base, size) == nullptr) {
     return -1;
   }
   // Keep the placeholder for the connection lifetime. Backends replace only
   // monotonically claimed portions, so MAP_FIXED never touches foreign VMAs.
+  // The CUDA backend replaces the whole placeholder with an address
+  // reservation of the driver where the driver has to place the memory.
   conn->va_base = base;
   conn->va_size = size;
   conn->va_next = base;

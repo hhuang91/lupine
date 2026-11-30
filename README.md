@@ -90,6 +90,27 @@ newer glibc distributions, including Ubuntu 22.04, without requiring host copies
 of libstdc++, nghttp2, or OpenSSL. Linux clients require glibc 2.28 or newer;
 CentOS/RHEL 7 and Ubuntu 18.04 are no longer supported.
 
+## Servers under WSL2
+
+A Linux server built for CUDA 12.2 or newer runs under WSL2 on the Windows
+driver. That driver maps registered host memory at a device address other than
+its host address, so the server takes page-locked host memory from CUDA's
+virtual memory management instead: `cuMemCreate` with a host location, mapped
+into the connection's arena and opened to the CPU and the device at one
+address. The driver honors a requested device address only in a low band of
+the address space, so such a server hosts its arenas from 128 GiB to 384 GiB,
+32 GiB per connection, and a client adopts that window during the handshake.
+
+Each page-locked allocation occupies a multiple of 2 MiB there, and its
+address range is not reused within a connection. `cuMemAllocManaged` returns
+`CUDA_ERROR_NOT_SUPPORTED`, as does a portable host allocation shared with a
+second server, and the `__managed__` globals of a module are not placed in the
+arena.
+
+The server selects this mode when its `libcuda.so.1` loads from the WSL driver
+directory. `LUPINE_VMM_ARENA=1` or `LUPINE_VMM_ARENA=0` overrides the
+selection.
+
 ## Graceful Server Checkpoints
 
 On Linux, `SIGTERM` stops the server from accepting connections, asks every

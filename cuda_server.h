@@ -3,6 +3,10 @@
 
 #include "rpc.h"
 
+// Selects, once per process and before a connection's handshake, how this
+// machine's driver backs identity allocations, and sets the arena window that
+// backing needs. LUPINE_VMM_ARENA=1 or 0 overrides the detection.
+void lupine_server_configure_identity_memory();
 bool lupine_server_initialize_connection(conn_t *conn);
 void lupine_server_cleanup_connection(conn_t *conn);
 void lupine_server_cleanup_identity_allocations(conn_t *conn);

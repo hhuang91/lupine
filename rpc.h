@@ -110,6 +110,12 @@ static constexpr unsigned int LUPINE_VA_ARENA_COUNT = 8;
 // cannot work for every window: a positive offset from a high base leaves
 // canonical user space, and a negative one underflows from a low base.
 static constexpr uintptr_t LUPINE_VA_WRITE_BASE = UINT64_C(0x480000000000);
+// The WSL2 GPU driver honors a device address the caller chooses only in a low
+// band: fixed reservations were placed as requested from 64 GiB to 504 GiB. A
+// server on that driver hosts its arenas there, above the addresses the driver
+// assigns by itself.
+static constexpr uintptr_t LUPINE_VA_WSL_FIRST_BASE = UINT64_C(0x2000000000);
+static constexpr size_t LUPINE_VA_WSL_ARENA_SIZE = UINT64_C(0x800000000);
 
 // The address range a peer is able to host arenas in. The server's driver
 // decides this, so the server states it and the client carves its own arenas
@@ -121,6 +127,11 @@ struct lupine_va_window {
   size_t size;
 };
 extern lupine_va_window lupine_va_local_window(void);
+// Replaces the window this process states and hosts arenas in. A server whose
+// driver needs another range than the platform's calls it once, before it
+// accepts a connection. The server then refuses an arena outside the window,
+// and the client adopts the window from the refusal.
+extern void lupine_va_set_local_window(const lupine_va_window &window);
 
 struct rpc_host_allocation_write {
   uintptr_t start;

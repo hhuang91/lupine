@@ -1105,6 +1105,78 @@ void test_client_retries_va_conflict_on_same_connection() {
 }
 #endif
 
+// TSan owns these fixed test addresses itself; see test_rpc_read_uses_w_offset.
+#if defined(MAP_FIXED_NOREPLACE) && !defined(__SANITIZE_THREAD__) &&           \
+    !defined(_WIN32) && !defined(__APPLE__)
+// A server whose driver hosts arenas in a range of its own sets its window. It
+// then accepts an arena only on a slot of that window, and its refusal of any
+// other range states the window, which the client retries in.
+void test_server_hosts_arenas_only_in_a_set_window() {
+  const lupine_va_window platform = lupine_va_local_window();
+  const size_t platform_arena = platform.size / LUPINE_VA_ARENA_COUNT;
+  const size_t arena = UINT64_C(0x40000000);
+  const lupine_va_window window = {platform.base + 4 * platform_arena,
+                                   arena * LUPINE_VA_ARENA_COUNT};
+  lupine_va_set_local_window(window);
+  require(lupine_va_local_window().base == window.base &&
+              lupine_va_local_window().size == window.size,
+          "the set window was not the stated one");
+
+  conn_t conn = {};
+  require(lupine_va_reserve_server(&conn, platform.base, platform_arena) < 0,
+          "server hosted an arena outside its set window");
+  require(lupine_va_reserve_server(&conn, window.base + arena / 2, arena) < 0,
+          "server hosted an arena that straddles two slots");
+  require(lupine_va_reserve_server(&conn, window.base, arena * 2) < 0,
+          "server hosted an arena larger than a slot");
+  require(lupine_va_reserve_server(&conn, window.base + window.size, arena) < 0,
+          "server hosted an arena past the end of its window");
+  require(lupine_va_reserve_server(&conn, window.base + 3 * arena, arena) == 0,
+          "server refused a slot of its set window");
+  require(conn.va_base == window.base + 3 * arena && conn.va_size == arena,
+          "server recorded another range than the slot");
+  lupine_va_release(&conn);
+
+  // The client of this single-process pair names its arena without mapping it,
+  // so the server's reservation of the same range succeeds.
+  h2_pair pair;
+  init_pair_sockets(&pair);
+  pair.client.va_base = platform.base;
+  pair.client.va_size = platform_arena;
+  int server_result = -1;
+  std::thread server([&] {
+    server_result = rpc_http2_server_init_with_metadata(&pair.server, nullptr);
+  });
+  require(rpc_http2_client_init(&pair.client) == LUPINE_RPC_HTTP2_VA_CONFLICT,
+          "server did not refuse an arena in the platform's window");
+  lupine_va_window stated = {};
+  require(rpc_http2_peer_va_window(&pair.client, &stated) &&
+              stated.base == window.base && stated.size == window.size,
+          "the refusal did not state the set window");
+
+  pair.client.va_base = stated.base;
+  pair.client.va_size = stated.size / LUPINE_VA_ARENA_COUNT;
+  pair.client.va_next = 0;
+  require(rpc_http2_client_retry_handshake(&pair.client) == 0,
+          "client did not retry in the stated window");
+  server.join();
+  require(server_result == 0, "server did not accept a slot of its window");
+  require(pair.server.va_base == window.base && pair.server.va_size == arena,
+          "server hosts another arena than the client named");
+
+  pair.client.va_base = 0;
+  pair.client.va_size = 0;
+  pair.client.va_next = 0;
+  lupine_va_release(&pair.server);
+  lupine_va_set_local_window({});
+  require(lupine_va_local_window().base == platform.base &&
+              lupine_va_local_window().size == platform.size,
+          "clearing the set window did not restore the platform's");
+  rpc_http2_destroy(&pair.client);
+  rpc_http2_destroy(&pair.server);
+}
+#endif
+
 void test_client_await_ready_reports_bulk_token(bool advertise) {
   h2_pair pair;
   init_pair_sockets(&pair);
@@ -3028,6 +3100,10 @@ int main() {
   RUN_CASE(test_client_await_ready_rejects_stale_bundle());
 #if !defined(_WIN32) && !defined(__APPLE__)
   RUN_CASE(test_client_retries_va_conflict_on_same_connection());
+#endif
+#if defined(MAP_FIXED_NOREPLACE) && !defined(__SANITIZE_THREAD__) &&           \
+    !defined(_WIN32) && !defined(__APPLE__)
+  RUN_CASE(test_server_hosts_arenas_only_in_a_set_window());
 #endif
   RUN_CASE(test_client_await_ready_reports_bulk_token(true));
   RUN_CASE(test_client_await_ready_reports_bulk_token(false));

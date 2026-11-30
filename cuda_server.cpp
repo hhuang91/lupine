@@ -22,6 +22,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -62,15 +63,22 @@
 
 #if defined(__linux__)
 static thread_local conn_t *lupine_server_va_connection = nullptr;
+// Set by lupine_server_configure_identity_memory before a connection is
+// served. The driver maps registered host memory at a device address other
+// than its host address, so an identity allocation is host memory that CUDA's
+// virtual memory management maps at the arena address, and the arena is one
+// CUDA address reservation.
+static bool lupine_server_vmm_arena = false;
 #endif
 
 // The mmap interposer places the driver's managed VA reservations made inside
 // `allocate` in the connection's identity arena: cuMemAllocManaged and the
-// __managed__ globals a module load creates.
+// __managed__ globals a module load creates. An arena that CUDA reserves takes
+// none of them: a mapping placed in it would replace part of the reservation.
 template <typename F>
 static CUresult lupine_in_va_arena(conn_t *conn, F &&allocate) {
 #if defined(__linux__)
-  if (conn->va_size != 0) {
+  if (conn->va_size != 0 && !lupine_server_vmm_arena) {
     conn_t *previous = lupine_server_va_connection;
     lupine_server_va_connection = conn;
     CUresult result = allocate();
@@ -2719,6 +2727,9 @@ struct lupine_server_allocation {
   size_t size = 0;
   unsigned int flags = 0;
   lupine_server_allocation_kind kind = lupine_server_allocation_kind::host;
+  // The memory that CUDA's virtual memory management mapped at the address;
+  // zero for a registered mapping and for unified memory.
+  CUmemGenericAllocationHandle handle = 0;
 };
 
 struct lupine_server_allocation_state {
@@ -2734,6 +2745,108 @@ bool lupine_record_server_allocation(
   return lupine_server_state.allocations.emplace(address, allocation).second;
 }
 
+#if defined(__linux__) && CUDA_VERSION >= 12020
+// Arenas whose placeholder a CUDA address reservation has replaced.
+struct lupine_server_vmm_state {
+  std::mutex mutex;
+  std::unordered_set<conn_t *> reserved;
+};
+
+lupine_server_vmm_state lupine_server_vmm;
+
+// The driver places memory at an arena address only inside a reservation of
+// its own, and it honors the address of a reservation only where nothing else
+// is mapped. One reservation therefore takes the place of the whole
+// placeholder, when the first allocation needs it.
+CUresult lupine_server_vmm_reserve_arena(conn_t *conn) {
+  std::lock_guard<std::mutex> lock(lupine_server_vmm.mutex);
+  if (lupine_server_vmm.reserved.count(conn) != 0) {
+    return CUDA_SUCCESS;
+  }
+  void *base = reinterpret_cast<void *>(conn->va_base);
+  munmap(base, conn->va_size);
+  CUdeviceptr reserved = 0;
+  CUresult result =
+      cuMemAddressReserve(&reserved, conn->va_size, 0, conn->va_base, 0);
+  if (result == CUDA_SUCCESS && reserved != conn->va_base) {
+    (void)cuMemAddressFree(reserved, conn->va_size);
+    result = CUDA_ERROR_NOT_SUPPORTED;
+  }
+  if (result != CUDA_SUCCESS) {
+    // Hold the range again, so that no other mapping lands in the arena.
+    (void)lupine_server_mmap(nullptr, base, conn->va_size, 0, PROT_NONE,
+                             MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE |
+                                 MAP_FIXED_NOREPLACE,
+                             -1, 0);
+    return result;
+  }
+  lupine_server_vmm.reserved.insert(conn);
+  return CUDA_SUCCESS;
+}
+
+// Host memory that the CPU and the device reach at one address: created with
+// a host location, mapped into the arena, and opened to both. The size is
+// rounded up to the granularity of such memory, 2 MiB on the WSL2 driver.
+CUresult lupine_server_vmm_allocate(conn_t *conn, uintptr_t *pointer,
+                                    size_t bytes, unsigned int flags,
+                                    lupine_server_allocation_kind kind) {
+  CUresult result = lupine_server_vmm_reserve_arena(conn);
+  if (result != CUDA_SUCCESS) {
+    return result;
+  }
+  CUdevice device = 0;
+  result = cuCtxGetDevice(&device);
+  if (result != CUDA_SUCCESS) {
+    return result;
+  }
+  CUmemAllocationProp prop = {};
+  prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+  prop.location.type = CU_MEM_LOCATION_TYPE_HOST;
+  size_t granularity = 0;
+  if (cuMemGetAllocationGranularity(&granularity, &prop,
+                                    CU_MEM_ALLOC_GRANULARITY_MINIMUM) !=
+          CUDA_SUCCESS ||
+      granularity == 0 || (granularity & (granularity - 1)) != 0) {
+    return CUDA_ERROR_NOT_SUPPORTED;
+  }
+  size_t storage_size = (bytes + granularity - 1) & ~(granularity - 1);
+  uintptr_t address = 0;
+  if (storage_size < bytes ||
+      !lupine_va_claim(conn, storage_size, granularity, &address)) {
+    return CUDA_ERROR_OUT_OF_MEMORY;
+  }
+  CUmemGenericAllocationHandle handle = 0;
+  result = cuMemCreate(&handle, storage_size, &prop, 0);
+  if (result != CUDA_SUCCESS) {
+    return result;
+  }
+  result = cuMemMap(address, storage_size, 0, handle, 0);
+  if (result == CUDA_SUCCESS) {
+    CUmemAccessDesc access[2] = {};
+    access[0].location.type = CU_MEM_LOCATION_TYPE_HOST;
+    access[0].flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    access[1].location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    access[1].location.id = device;
+    access[1].flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    result = cuMemSetAccess(address, storage_size, access, 2);
+    if (result == CUDA_SUCCESS &&
+        !lupine_record_server_allocation(
+            address, {conn, storage_size, flags, kind, handle})) {
+      result = CUDA_ERROR_OUT_OF_MEMORY;
+    }
+    if (result != CUDA_SUCCESS) {
+      (void)cuMemUnmap(address, storage_size);
+    }
+  }
+  if (result != CUDA_SUCCESS) {
+    (void)cuMemRelease(handle);
+    return result;
+  }
+  *pointer = address;
+  return CUDA_SUCCESS;
+}
+#endif
+
 CUresult lupine_server_map_host_allocation(conn_t *conn, void **pointer,
                                            CUdeviceptr *device_pointer,
                                            size_t bytes, unsigned int flags,
@@ -2744,6 +2857,23 @@ CUresult lupine_server_map_host_allocation(conn_t *conn, void **pointer,
   void *requested = *pointer;
   *pointer = nullptr;
   *device_pointer = 0;
+#if CUDA_VERSION >= 12020
+  if (lupine_server_vmm_arena) {
+    // A portable replica keeps the address another server chose, which this
+    // driver places only inside its own window.
+    if (requested != nullptr || conn->va_size == 0) {
+      return CUDA_ERROR_NOT_SUPPORTED;
+    }
+    uintptr_t address = 0;
+    CUresult result = lupine_server_vmm_allocate(
+        conn, &address, bytes, flags, lupine_server_allocation_kind::host);
+    if (result == CUDA_SUCCESS) {
+      *pointer = reinterpret_cast<void *>(address);
+      *device_pointer = address;
+    }
+    return result;
+  }
+#endif
   long configured_page_size = sysconf(_SC_PAGESIZE);
   size_t page_size = configured_page_size > 0
                          ? static_cast<size_t>(configured_page_size)
@@ -2823,6 +2953,11 @@ CUresult lupine_server_managed_alloc(conn_t *conn, CUdeviceptr *pointer,
 #if !defined(__linux__)
   return CUDA_ERROR_NOT_SUPPORTED;
 #else
+  // The driver chooses the address of unified memory, and an arena that CUDA
+  // reserves leaves the driver no place of its own in it.
+  if (lupine_server_vmm_arena) {
+    return CUDA_ERROR_NOT_SUPPORTED;
+  }
   CUresult result = lupine_in_va_arena(
       conn, [&] { return cuMemAllocManaged(pointer, bytes, flags); });
   if (result != CUDA_SUCCESS) {
@@ -2845,6 +2980,14 @@ CUresult
 lupine_free_server_allocation(uintptr_t address,
                               const lupine_server_allocation &allocation) {
   CUresult result = CUDA_SUCCESS;
+#if defined(__linux__) && CUDA_VERSION >= 12020
+  if (allocation.handle != 0) {
+    // The address stays inside the arena's reservation.
+    result = cuMemUnmap(address, allocation.size);
+    CUresult released = cuMemRelease(allocation.handle);
+    return result != CUDA_SUCCESS ? result : released;
+  }
+#endif
   if (allocation.kind == lupine_server_allocation_kind::host) {
     result = cuMemHostUnregister(reinterpret_cast<void *>(address));
 #if defined(__linux__)
@@ -3041,16 +3184,49 @@ int handle_cuMemFree_v2(conn_t *conn) {
 }
 
 void lupine_server_cleanup_identity_allocations(conn_t *conn) {
-  std::lock_guard<std::mutex> lock(lupine_server_state.mutex);
-  auto &allocations = lupine_server_state.allocations;
-  for (auto it = allocations.begin(); it != allocations.end();) {
-    if (it->second.conn != conn) {
-      ++it;
-      continue;
+  {
+    std::lock_guard<std::mutex> lock(lupine_server_state.mutex);
+    auto &allocations = lupine_server_state.allocations;
+    for (auto it = allocations.begin(); it != allocations.end();) {
+      if (it->second.conn != conn) {
+        ++it;
+        continue;
+      }
+      (void)lupine_free_server_allocation(it->first, it->second);
+      it = allocations.erase(it);
     }
-    (void)lupine_free_server_allocation(it->first, it->second);
-    it = allocations.erase(it);
   }
+#if defined(__linux__) && CUDA_VERSION >= 12020
+  std::lock_guard<std::mutex> lock(lupine_server_vmm.mutex);
+  if (lupine_server_vmm.reserved.erase(conn) != 0) {
+    (void)cuMemAddressFree(conn->va_base, conn->va_size);
+  }
+#endif
+}
+
+void lupine_server_configure_identity_memory() {
+#if defined(__linux__) && CUDA_VERSION >= 12020
+  static std::once_flag once;
+  std::call_once(once, [] {
+    // The WSL2 driver maps registered host memory at a device address of its
+    // own, and it honors a device address the caller chooses only in a low
+    // band. Its library is the one loaded from the WSL driver directory.
+    Dl_info library = {};
+    void *symbol = dlsym(RTLD_DEFAULT, "cuInit");
+    bool vmm = symbol != nullptr && dladdr(symbol, &library) != 0 &&
+               library.dli_fname != nullptr &&
+               strstr(library.dli_fname, "/wsl/") != nullptr;
+    if (const char *choice = getenv("LUPINE_VMM_ARENA")) {
+      vmm = strcmp(choice, "0") != 0;
+    }
+    lupine_server_vmm_arena = vmm;
+    if (vmm) {
+      lupine_va_set_local_window(
+          {LUPINE_VA_WSL_FIRST_BASE,
+           LUPINE_VA_WSL_ARENA_SIZE * LUPINE_VA_ARENA_COUNT});
+    }
+  });
+#endif
 }
 
 int handle_cuGraphLaunch(conn_t *conn) {
