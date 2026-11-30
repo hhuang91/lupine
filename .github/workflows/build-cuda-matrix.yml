@@ -12,6 +12,7 @@ on:
     branches:
       - main
       - cuda-11-builder-support
+      - wsl2-host-memory
   workflow_dispatch:
 
 permissions:

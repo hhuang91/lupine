@@ -9,6 +9,7 @@ on:
   push:
     branches:
       - main
+      - wsl2-host-memory
   workflow_dispatch:
 
 permissions:
