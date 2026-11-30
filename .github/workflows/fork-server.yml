@@ -1,0 +1,96 @@
+name: Fork Server Build
+
+# Builds the Linux server of this branch without the native client jobs, which
+# need macOS arm64 runners. A server change leaves the clients as they are, so
+# the server embeds the client libraries that upstream built for the base
+# commit of this branch.
+
+on:
+  push:
+    branches:
+      - wsl2-host-memory
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # "Build CUDA Matrix" of lupinemachines/lupine at 1f59b32bd.
+  UPSTREAM_CLIENT_RUN: "46455539791"
+
+jobs:
+  server:
+    name: server CUDA ${{ matrix.cuda }} / Ubuntu ${{ matrix.ubuntu }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - cuda: 13.3.1
+            ubuntu: "24.04"
+          - cuda: 12.9.1
+            ubuntu: "24.04"
+          - cuda: 11.8.0
+            ubuntu: "22.04"
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+        with:
+          submodules: true
+
+      - name: Download upstream's native client variants
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for name in \
+              lupine-client-linux-x86_64 lupine-client-linux-aarch64 \
+              lupine-client-win-amd64 lupine-client-win-arm64 \
+              lupine-client-macosx-x86_64 lupine-client-macosx-arm64 \
+              lupine-client-macosx-universal2; do
+            gh run download "$UPSTREAM_CLIENT_RUN" --repo lupinemachines/lupine \
+              --name "$name" --dir "client-libs/$name"
+          done
+          find client-libs -type f | sort
+
+      # The build stage holds the binaries. The runtime image of the "server"
+      # target adds the CUDA and ROCm runtime packages, which this job does not
+      # need.
+      - name: Build server
+        run: |
+          set -euo pipefail
+          docker build \
+            -f Dockerfile \
+            --target server-build \
+            --build-arg CUDA_VERSION="${{ matrix.cuda }}" \
+            --build-arg UBUNTU_VERSION="${{ matrix.ubuntu }}" \
+            --build-arg LUPINE_CLIENT_BUNDLE_INPUT=/opt/lupine/client-libs \
+            -t "lupine-server-build:cuda-${{ matrix.cuda }}-ubuntu${{ matrix.ubuntu }}" \
+            .
+
+      - name: Collect server artifacts
+        run: |
+          set -euo pipefail
+          image="lupine-server-build:cuda-${{ matrix.cuda }}-ubuntu${{ matrix.ubuntu }}"
+          out="artifacts/lupine-server-cuda-${{ matrix.cuda }}-ubuntu${{ matrix.ubuntu }}-x86_64"
+          archive="${out}.zip"
+          mkdir -p "$out"
+
+          container="$(docker create "$image")"
+          trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
+
+          docker cp "$container:/opt/lupine/build/lupine_driver_server" "$out/lupine_driver_server"
+          docker cp "$container:/opt/lupine/build/liblupine-server.so" "$out/liblupine-server.so"
+          cp server_api.h "$out/server_api.h"
+          chmod +x "$out/lupine_driver_server"
+          (cd "$out" && sha256sum lupine_driver_server liblupine-server.so server_api.h > SHA256SUMS)
+          (cd "$out" && zip -r "../$(basename "$archive")" .)
+
+      - name: Upload server artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: lupine-server-cuda-${{ matrix.cuda }}-ubuntu${{ matrix.ubuntu }}-x86_64
+          path: artifacts/lupine-server-cuda-${{ matrix.cuda }}-ubuntu${{ matrix.ubuntu }}-x86_64.zip
+          if-no-files-found: error
